@@ -88,6 +88,8 @@ import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
 import org.maplibre.android.style.expressions.Expression
 import org.maplibre.android.style.layers.CircleLayer
+import org.maplibre.android.style.layers.FillExtrusionLayer
+import org.maplibre.android.style.layers.FillLayer
 import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
@@ -107,10 +109,19 @@ import ru.chelbustracker.app.ui.theme.colorInt
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.cos
+import kotlin.math.hypot
 
 private val CHELYABINSK_CENTER = LatLng(55.1644, 61.4368)
 
 private data class MapStyleSpec(val label: String, val url: String, val isDark: Boolean)
+
+private data class SelectedPoiInfo(
+    val name: String,
+    val category: PoiCategory,
+    val lat: Double,
+    val lng: Double
+)
 
 private val MAP_STYLES = listOf(
     MapStyleSpec("Светлая 3D", "https://tiles.openfreemap.org/styles/liberty", false),
@@ -123,15 +134,23 @@ private const val SRC_ROUTE_STOPS = "route-stops-source"
 private const val SRC_STOPS = "stops-source"
 private const val SRC_FAV_STOPS = "fav-selected-stops-source"
 private const val SRC_VEHICLES = "vehicles-source"
+private const val SRC_VEHICLES_3D_SHADOW = "vehicles-3d-shadow-source"
+private const val SRC_VEHICLES_3D = "vehicles-3d-source"
 
+private const val LYR_POI_MAJOR = "custom-poi-major"
+private const val LYR_POI_DETAIL = "custom-poi-detail"
 private const val LYR_ROUTE_CASING = "route-casing-layer"
 private const val LYR_ROUTE_LINE = "route-line-layer"
 private const val LYR_ROUTE_STOPS = "route-stops-layer"
 private const val LYR_STOPS_CIRCLE = "stops-circle-layer"
 private const val LYR_FAV_STOPS_CIRCLE = "fav-selected-stops-layer"
 private const val LYR_STOPS_LABEL = "stops-label-layer"
+private const val LYR_VEHICLES_3D_SHADOW = "vehicles-3d-shadow-layer"
+private const val LYR_VEHICLES_3D = "vehicles-3d-layer"
 private const val LYR_VEHICLES_ARROW = "vehicles-arrow-layer"
 private const val LYR_VEHICLES_BADGE = "vehicles-badge-layer"
+
+private const val ZOOM_3D_VEHICLES = 14.5
 
 private fun TransportType.hexColor(): String = when (this) {
     TransportType.BUS -> "#16A34A"
@@ -183,6 +202,8 @@ fun MapScreen(
     val registeredSprites = remember { HashSet<String>() }
     val motionEngine = remember { VehicleMotionEngine() }
     var isMapResumed by remember { mutableStateOf(true) }
+    var selectedPoi by remember { mutableStateOf<SelectedPoiInfo?>(null) }
+    val had3DFeatures = remember { BooleanArray(1) }
 
     val currentStyleSpec = MAP_STYLES[state.mapStyleIndex.coerceIn(0, MAP_STYLES.lastIndex)]
 
@@ -194,6 +215,69 @@ fun MapScreen(
                 registeredSprites.add(id)
             }
         }
+        PoiCategory.entries.forEach { cat ->
+            if (cat.spriteId !in registeredSprites) {
+                style.addImage(cat.spriteId, MapSpriteFactory.createPoiIconBitmap(cat, densityPx))
+                registeredSprites.add(cat.spriteId)
+            }
+        }
+    }
+
+    fun buildPoiIconExpression(): Expression {
+        val keyExpr = Expression.coalesce(Expression.get("subclass"), Expression.get("class"))
+        return Expression.match(
+            keyExpr,
+            Expression.literal(PoiCategory.GENERIC.spriteId),
+            Expression.stop("cafe", Expression.literal(PoiCategory.FOOD.spriteId)),
+            Expression.stop("restaurant", Expression.literal(PoiCategory.FOOD.spriteId)),
+            Expression.stop("fast_food", Expression.literal(PoiCategory.FOOD.spriteId)),
+            Expression.stop("bar", Expression.literal(PoiCategory.FOOD.spriteId)),
+            Expression.stop("pub", Expression.literal(PoiCategory.FOOD.spriteId)),
+            Expression.stop("bakery", Expression.literal(PoiCategory.FOOD.spriteId)),
+            Expression.stop("ice_cream", Expression.literal(PoiCategory.FOOD.spriteId)),
+            Expression.stop("food_court", Expression.literal(PoiCategory.FOOD.spriteId)),
+            Expression.stop("school", Expression.literal(PoiCategory.SCHOOL.spriteId)),
+            Expression.stop("university", Expression.literal(PoiCategory.SCHOOL.spriteId)),
+            Expression.stop("college", Expression.literal(PoiCategory.SCHOOL.spriteId)),
+            Expression.stop("kindergarten", Expression.literal(PoiCategory.SCHOOL.spriteId)),
+            Expression.stop("library", Expression.literal(PoiCategory.SCHOOL.spriteId)),
+            Expression.stop("bank", Expression.literal(PoiCategory.BANK.spriteId)),
+            Expression.stop("atm", Expression.literal(PoiCategory.BANK.spriteId)),
+            Expression.stop("hospital", Expression.literal(PoiCategory.HEALTH.spriteId)),
+            Expression.stop("clinic", Expression.literal(PoiCategory.HEALTH.spriteId)),
+            Expression.stop("pharmacy", Expression.literal(PoiCategory.HEALTH.spriteId)),
+            Expression.stop("doctors", Expression.literal(PoiCategory.HEALTH.spriteId)),
+            Expression.stop("dentist", Expression.literal(PoiCategory.HEALTH.spriteId)),
+            Expression.stop("grocery", Expression.literal(PoiCategory.SHOP.spriteId)),
+            Expression.stop("supermarket", Expression.literal(PoiCategory.SHOP.spriteId)),
+            Expression.stop("shop", Expression.literal(PoiCategory.SHOP.spriteId)),
+            Expression.stop("mall", Expression.literal(PoiCategory.SHOP.spriteId)),
+            Expression.stop("convenience", Expression.literal(PoiCategory.SHOP.spriteId)),
+            Expression.stop("clothes", Expression.literal(PoiCategory.SHOP.spriteId)),
+            Expression.stop("clothing_store", Expression.literal(PoiCategory.SHOP.spriteId)),
+            Expression.stop("department_store", Expression.literal(PoiCategory.SHOP.spriteId)),
+            Expression.stop("electronics", Expression.literal(PoiCategory.SHOP.spriteId)),
+            Expression.stop("hardware", Expression.literal(PoiCategory.SHOP.spriteId)),
+            Expression.stop("bookshop", Expression.literal(PoiCategory.SHOP.spriteId)),
+            Expression.stop("florist", Expression.literal(PoiCategory.SHOP.spriteId)),
+            Expression.stop("beauty", Expression.literal(PoiCategory.SHOP.spriteId)),
+            Expression.stop("hairdresser", Expression.literal(PoiCategory.SHOP.spriteId)),
+            Expression.stop("park", Expression.literal(PoiCategory.LEISURE.spriteId)),
+            Expression.stop("stadium", Expression.literal(PoiCategory.LEISURE.spriteId)),
+            Expression.stop("playground", Expression.literal(PoiCategory.LEISURE.spriteId)),
+            Expression.stop("cinema", Expression.literal(PoiCategory.LEISURE.spriteId)),
+            Expression.stop("theatre", Expression.literal(PoiCategory.LEISURE.spriteId)),
+            Expression.stop("museum", Expression.literal(PoiCategory.LEISURE.spriteId)),
+            Expression.stop("attraction", Expression.literal(PoiCategory.LEISURE.spriteId)),
+            Expression.stop("fitness_centre", Expression.literal(PoiCategory.LEISURE.spriteId)),
+            Expression.stop("swimming_pool", Expression.literal(PoiCategory.LEISURE.spriteId)),
+            Expression.stop("lodging", Expression.literal(PoiCategory.LEISURE.spriteId)),
+            Expression.stop("hotel", Expression.literal(PoiCategory.LEISURE.spriteId)),
+            Expression.stop("fuel", Expression.literal(PoiCategory.AUTO.spriteId)),
+            Expression.stop("parking", Expression.literal(PoiCategory.AUTO.spriteId)),
+            Expression.stop("car_repair", Expression.literal(PoiCategory.AUTO.spriteId)),
+            Expression.stop("car_wash", Expression.literal(PoiCategory.AUTO.spriteId))
+        )
     }
 
     fun ensureVehicleSprite(style: Style, type: TransportType, routeNum: String, selected: Boolean): String {
@@ -210,12 +294,113 @@ fun MapScreen(
 
     fun setupCustomLayers(style: Style, isDark: Boolean) {
         registeredSprites.clear()
+        had3DFeatures[0] = false
         ensureBaseSprites(style)
+
+        // Hide built-in transliterated POI layers so our Russian categorized POI layers shine
+        listOf("poi_r20", "poi_r7", "poi_r1", "poi_transit").forEach { oldId ->
+            style.getLayer(oldId)?.setProperties(PropertyFactory.visibility(Property.NONE))
+        }
+
+        // Add rich Russian categorized POIs from OpenFreeMap's existing vector source
+        if (style.getSource("openmaptiles") != null) {
+            val poiIconExpr = buildPoiIconExpression()
+            val poiTextExpr = Expression.coalesce(
+                Expression.get("name:ru"),
+                Expression.get("name:nonlatin"),
+                Expression.get("name")
+            )
+            val isNotBus = Expression.neq(Expression.get("class"), Expression.literal("bus"))
+            val rankExpr = Expression.coalesce(Expression.get("rank"), Expression.literal(99))
+            val isImportantClass = Expression.match(
+                Expression.coalesce(Expression.get("subclass"), Expression.get("class")),
+                Expression.literal(false),
+                Expression.stop("cafe", Expression.literal(true)),
+                Expression.stop("restaurant", Expression.literal(true)),
+                Expression.stop("fast_food", Expression.literal(true)),
+                Expression.stop("school", Expression.literal(true)),
+                Expression.stop("university", Expression.literal(true)),
+                Expression.stop("college", Expression.literal(true)),
+                Expression.stop("kindergarten", Expression.literal(true)),
+                Expression.stop("bank", Expression.literal(true)),
+                Expression.stop("atm", Expression.literal(true)),
+                Expression.stop("hospital", Expression.literal(true)),
+                Expression.stop("clinic", Expression.literal(true)),
+                Expression.stop("pharmacy", Expression.literal(true)),
+                Expression.stop("grocery", Expression.literal(true)),
+                Expression.stop("supermarket", Expression.literal(true)),
+                Expression.stop("mall", Expression.literal(true)),
+                Expression.stop("park", Expression.literal(true)),
+                Expression.stop("cinema", Expression.literal(true)),
+                Expression.stop("theatre", Expression.literal(true)),
+                Expression.stop("museum", Expression.literal(true)),
+                Expression.stop("fuel", Expression.literal(true))
+            )
+
+            style.addLayer(
+                SymbolLayer(LYR_POI_MAJOR, "openmaptiles").apply {
+                    sourceLayer = "poi"
+                    minZoom = 13.6f
+                    setFilter(
+                        Expression.all(
+                            isNotBus,
+                            Expression.any(Expression.lte(rankExpr, Expression.literal(12)), isImportantClass)
+                        )
+                    )
+                    setProperties(
+                        PropertyFactory.iconImage(poiIconExpr),
+                        PropertyFactory.iconSize(0.85f),
+                        PropertyFactory.iconAllowOverlap(false),
+                        PropertyFactory.textField(poiTextExpr),
+                        PropertyFactory.textFont(arrayOf("Noto Sans Regular")),
+                        PropertyFactory.textSize(10.5f),
+                        PropertyFactory.textOffset(arrayOf(0f, 1.25f)),
+                        PropertyFactory.textAnchor(Property.TEXT_ANCHOR_TOP),
+                        PropertyFactory.textMaxWidth(9f),
+                        PropertyFactory.textOptional(true),
+                        PropertyFactory.textColor(if (isDark) "#E2E8F0" else "#1E293B"),
+                        PropertyFactory.textHaloColor(if (isDark) "#0F172A" else "#FFFFFF"),
+                        PropertyFactory.textHaloWidth(1.5f)
+                    )
+                }
+            )
+
+            style.addLayer(
+                SymbolLayer(LYR_POI_DETAIL, "openmaptiles").apply {
+                    sourceLayer = "poi"
+                    minZoom = 15.3f
+                    setFilter(
+                        Expression.all(
+                            isNotBus,
+                            Expression.gt(rankExpr, Expression.literal(12)),
+                            Expression.not(isImportantClass)
+                        )
+                    )
+                    setProperties(
+                        PropertyFactory.iconImage(poiIconExpr),
+                        PropertyFactory.iconSize(0.75f),
+                        PropertyFactory.iconAllowOverlap(false),
+                        PropertyFactory.textField(poiTextExpr),
+                        PropertyFactory.textFont(arrayOf("Noto Sans Regular")),
+                        PropertyFactory.textSize(9.8f),
+                        PropertyFactory.textOffset(arrayOf(0f, 1.2f)),
+                        PropertyFactory.textAnchor(Property.TEXT_ANCHOR_TOP),
+                        PropertyFactory.textMaxWidth(8.5f),
+                        PropertyFactory.textOptional(true),
+                        PropertyFactory.textColor(if (isDark) "#CBD5E1" else "#334155"),
+                        PropertyFactory.textHaloColor(if (isDark) "#0F172A" else "#FFFFFF"),
+                        PropertyFactory.textHaloWidth(1.4f)
+                    )
+                }
+            )
+        }
 
         style.addSource(GeoJsonSource(SRC_ROUTE))
         style.addSource(GeoJsonSource(SRC_ROUTE_STOPS))
         style.addSource(GeoJsonSource(SRC_STOPS))
         style.addSource(GeoJsonSource(SRC_FAV_STOPS))
+        style.addSource(GeoJsonSource(SRC_VEHICLES_3D_SHADOW))
+        style.addSource(GeoJsonSource(SRC_VEHICLES_3D))
         style.addSource(GeoJsonSource(SRC_VEHICLES))
 
         // Route casing + road-snapped line
@@ -284,6 +469,7 @@ fun MapScreen(
                 minZoom = 15.0f
                 setProperties(
                     PropertyFactory.textField(Expression.get("name")),
+                    PropertyFactory.textFont(arrayOf("Noto Sans Regular")),
                     PropertyFactory.textSize(11f),
                     PropertyFactory.textOffset(arrayOf(0f, 1.3f)),
                     PropertyFactory.textAnchor(Property.TEXT_ANCHOR_TOP),
@@ -295,22 +481,71 @@ fun MapScreen(
             }
         )
 
-        // Vehicle direction arrows (rotate with map bearing)
+        // 3D vehicle ground shadows (appear smoothly at zoom >= 14.5)
         style.addLayer(
-            SymbolLayer(LYR_VEHICLES_ARROW, SRC_VEHICLES).withProperties(
-                PropertyFactory.iconImage(Expression.get("arrow_id")),
-                PropertyFactory.iconRotate(Expression.get("bearing")),
-                PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_MAP),
-                PropertyFactory.iconAllowOverlap(true),
-                PropertyFactory.iconIgnorePlacement(true),
-                PropertyFactory.iconOpacity(Expression.get("arrow_opacity"))
-            )
+            FillLayer(LYR_VEHICLES_3D_SHADOW, SRC_VEHICLES_3D_SHADOW).apply {
+                minZoom = ZOOM_3D_VEHICLES.toFloat()
+                setProperties(
+                    PropertyFactory.fillColor("#000000"),
+                    PropertyFactory.fillOpacity(
+                        Expression.interpolate(
+                            Expression.linear(),
+                            Expression.zoom(),
+                            Expression.stop(14.5, 0.0f),
+                            Expression.stop(15.0, 0.28f)
+                        )
+                    )
+                )
+            }
         )
 
-        // Vehicle upright pill badges
+        // 3D extruded multi-part vehicles (buses, trolleybuses w/ poles, trams w/ pantographs)
+        style.addLayer(
+            FillExtrusionLayer(LYR_VEHICLES_3D, SRC_VEHICLES_3D).apply {
+                minZoom = ZOOM_3D_VEHICLES.toFloat()
+                setProperties(
+                    PropertyFactory.fillExtrusionColor(Expression.get("color")),
+                    PropertyFactory.fillExtrusionBase(Expression.get("base")),
+                    PropertyFactory.fillExtrusionHeight(Expression.get("height")),
+                    PropertyFactory.fillExtrusionOpacity(0.96f)
+                )
+            }
+        )
+
+        // 2D vehicle direction arrows (visible below 3D threshold)
+        style.addLayer(
+            SymbolLayer(LYR_VEHICLES_ARROW, SRC_VEHICLES).apply {
+                maxZoom = 14.9f
+                setProperties(
+                    PropertyFactory.iconImage(Expression.get("arrow_id")),
+                    PropertyFactory.iconRotate(Expression.get("bearing")),
+                    PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_MAP),
+                    PropertyFactory.iconAllowOverlap(true),
+                    PropertyFactory.iconIgnorePlacement(true),
+                    PropertyFactory.iconOpacity(Expression.get("arrow_opacity"))
+                )
+            }
+        )
+
+        // Vehicle upright pill badges (float above 3D roof when zoomed in)
         style.addLayer(
             SymbolLayer(LYR_VEHICLES_BADGE, SRC_VEHICLES).withProperties(
                 PropertyFactory.iconImage(Expression.get("icon_id")),
+                PropertyFactory.iconSize(
+                    Expression.interpolate(
+                        Expression.linear(),
+                        Expression.zoom(),
+                        Expression.stop(14.4, 1.0f),
+                        Expression.stop(15.4, 0.78f)
+                    )
+                ),
+                PropertyFactory.iconOffset(
+                    Expression.step(
+                        Expression.zoom(),
+                        Expression.literal(arrayOf(0f, 0f)),
+                        Expression.stop(14.8, Expression.literal(arrayOf(0f, -22f)))
+                    )
+                ),
                 PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_VIEWPORT),
                 PropertyFactory.iconAllowOverlap(true),
                 PropertyFactory.iconIgnorePlacement(true)
@@ -396,8 +631,9 @@ fun MapScreen(
             ?.setGeoJson(FeatureCollection.fromFeatures(favFeats))
     }
 
-    fun pushVehicleFeatures(style: Style, ui: MainUiState, renderedList: List<Vehicle>) {
+    fun pushVehicleFeatures(style: Style, ui: MainUiState, renderedList: List<Vehicle>, map: MapLibreMap?) {
         val features = ArrayList<Feature>(renderedList.size)
+        val visibleVehicles = ArrayList<Vehicle>(renderedList.size)
         for (v in renderedList) {
             if (ui.activeFilter != null && v.transport != ui.activeFilter) continue
             val isRouteMatch = ui.selectedRouteNum != null &&
@@ -406,6 +642,7 @@ fun MapScreen(
             if (ui.selectedRouteNum != null && !isRouteMatch && v.id != ui.selectedVehicle?.id) {
                 continue
             }
+            visibleVehicles.add(v)
             val isSel = v.id == ui.selectedVehicle?.id
             val iconId = ensureVehicleSprite(style, v.transport, v.routeNum, isSel)
             val f = Feature.fromGeometry(Point.fromLngLat(v.lng, v.lat)).apply {
@@ -419,6 +656,26 @@ fun MapScreen(
         }
         style.getSourceAs<GeoJsonSource>(SRC_VEHICLES)
             ?.setGeoJson(FeatureCollection.fromFeatures(features))
+
+        val zoom = map?.cameraPosition?.zoom ?: 13.0
+        if (zoom >= ZOOM_3D_VEHICLES) {
+            val bounds = runCatching { map?.projection?.visibleRegion?.latLngBounds }.getOrNull()
+            val batch = Vehicle3DGeometryBuilder.buildVisible3D(
+                vehicles = visibleVehicles,
+                selectedVehicleId = ui.selectedVehicle?.id,
+                bounds = bounds
+            )
+            style.getSourceAs<GeoJsonSource>(SRC_VEHICLES_3D_SHADOW)
+                ?.setGeoJson(FeatureCollection.fromFeatures(batch.shadowFeatures))
+            style.getSourceAs<GeoJsonSource>(SRC_VEHICLES_3D)
+                ?.setGeoJson(FeatureCollection.fromFeatures(batch.extrusionFeatures))
+            had3DFeatures[0] = true
+        } else if (had3DFeatures[0]) {
+            val empty = FeatureCollection.fromFeatures(emptyList())
+            style.getSourceAs<GeoJsonSource>(SRC_VEHICLES_3D_SHADOW)?.setGeoJson(empty)
+            style.getSourceAs<GeoJsonSource>(SRC_VEHICLES_3D)?.setGeoJson(empty)
+            had3DFeatures[0] = false
+        }
     }
 
     // Lifecycle binding for MapView
@@ -474,10 +731,11 @@ fun MapScreen(
                 val pad = 18f * densityPx
                 val box = RectF(screenPt.x - pad, screenPt.y - pad, screenPt.x + pad, screenPt.y + pad)
 
-                val vHits = map.queryRenderedFeatures(box, LYR_VEHICLES_BADGE)
+                val vHits = map.queryRenderedFeatures(box, LYR_VEHICLES_BADGE, LYR_VEHICLES_3D)
                 if (vHits.isNotEmpty()) {
                     val vid = vHits.first().getStringProperty("vehicle_id")
                     if (!vid.isNullOrBlank()) {
+                        selectedPoi = null
                         latestOnVehicleSelected(vid)
                         return@addOnMapClickListener true
                     }
@@ -493,11 +751,37 @@ fun MapScreen(
                     val sid = sHits.first().getStringProperty("stop_id")
                     val stop = latestState.stops.firstOrNull { it.id == sid }
                     if (stop != null) {
+                        selectedPoi = null
                         latestOnStopSelected(stop)
                         return@addOnMapClickListener true
                     }
                 }
 
+                val poiHits = runCatching {
+                    map.queryRenderedFeatures(box, LYR_POI_MAJOR, LYR_POI_DETAIL)
+                }.getOrDefault(emptyList())
+                if (poiHits.isNotEmpty()) {
+                    val feat = poiHits.first()
+                    val name = feat.getStringProperty("name:ru")
+                        ?: feat.getStringProperty("name:nonlatin")
+                        ?: feat.getStringProperty("name")
+                        ?: ""
+                    val subclass = feat.getStringProperty("subclass")
+                    val osmClass = feat.getStringProperty("class")
+                    val cat = PoiCategory.fromOsmTag(subclass, osmClass)
+                    val pt = feat.geometry() as? Point
+                    if (name.isNotBlank() && pt != null) {
+                        selectedPoi = SelectedPoiInfo(
+                            name = name,
+                            category = cat,
+                            lat = pt.latitude(),
+                            lng = pt.longitude()
+                        )
+                        return@addOnMapClickListener true
+                    }
+                }
+
+                selectedPoi = null
                 latestOnClearSearch()
                 false
             }
@@ -515,7 +799,7 @@ fun MapScreen(
             activateLocationIfPermitted(map, style)
             loadedStyle = style
             pushStopsAndRoute(style, latestState)
-            pushVehicleFeatures(style, latestState, latestState.vehicles)
+            pushVehicleFeatures(style, latestState, latestState.vehicles, map)
         }
     }
 
@@ -558,13 +842,13 @@ fun MapScreen(
     }
 
     // Continuous 30 FPS silky-smooth movement loop (Yandex Maps style)
-    LaunchedEffect(loadedStyle, isMapResumed) {
+    LaunchedEffect(loadedStyle, isMapResumed, mapLibreMap) {
         val style = loadedStyle ?: return@LaunchedEffect
         if (!isMapResumed) return@LaunchedEffect
         while (isActive) {
             val frameVehicles = motionEngine.sampleFrame(SystemClock.uptimeMillis())
             if (frameVehicles.isNotEmpty()) {
-                pushVehicleFeatures(style, latestState, frameVehicles)
+                pushVehicleFeatures(style, latestState, frameVehicles, mapLibreMap)
             }
             delay(33L)
         }
@@ -573,6 +857,7 @@ fun MapScreen(
     // Re-render immediately on filter/selection changes
     LaunchedEffect(
         loadedStyle,
+        mapLibreMap,
         state.activeFilter,
         state.selectedRouteTransport,
         state.selectedRouteNum,
@@ -580,7 +865,7 @@ fun MapScreen(
     ) {
         val style = loadedStyle ?: return@LaunchedEffect
         val list = motionEngine.sampleFrame(SystemClock.uptimeMillis()).ifEmpty { state.vehicles }
-        pushVehicleFeatures(style, state, list)
+        pushVehicleFeatures(style, state, list, mapLibreMap)
     }
 
     // Toggle 2D/3D tilt smoothly
@@ -911,6 +1196,86 @@ fun MapScreen(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+        }
+
+        // Tappable POI bottom card with 1-tap "Ближайшая остановка"
+        val poi = selectedPoi
+        if (poi != null) {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 68.dp, bottom = 56.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(Color(poi.category.colorInt))
+                    ) {
+                        Icon(
+                            Icons.Default.Place,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            poi.name,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            poi.category.labelRu,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.clickable {
+                                val nearest = state.stops.minByOrNull { s ->
+                                    val dy = (s.lat - poi.lat) * 111320.0
+                                    val dx = (s.lng - poi.lng) * 111320.0 * cos(Math.toRadians(poi.lat))
+                                    hypot(dx, dy)
+                                }
+                                selectedPoi = null
+                                if (nearest != null) {
+                                    onStopSelected(nearest)
+                                    mapLibreMap?.animateCamera(
+                                        CameraUpdateFactory.newLatLngZoom(LatLng(nearest.lat, nearest.lng), 16.0),
+                                        500
+                                    )
+                                }
+                            }
+                        ) {
+                            Text(
+                                "Ближайшая остановка",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                    IconButton(onClick = { selectedPoi = null }) {
+                        Icon(Icons.Default.Close, contentDescription = "Закрыть")
+                    }
+                }
             }
         }
 
