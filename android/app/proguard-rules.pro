@@ -1,0 +1,2 @@
+-keep class ru.chelbustracker.app.rust.NativeBridge { *; }
+-keep class ru.chelbustracker.app.data.** { *; }
