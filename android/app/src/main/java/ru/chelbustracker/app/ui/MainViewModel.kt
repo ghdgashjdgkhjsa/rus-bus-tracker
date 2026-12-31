@@ -1,6 +1,7 @@
 package ru.chelbustracker.app.ui
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
@@ -38,6 +39,8 @@ data class MainUiState(
     val isRefreshingGps: Boolean = false,
     val statusError: String? = null,
     val lastGpsEpochSec: Long = 0,
+    val gpsUpdateSeq: Long = 0,
+    val gpsIntervalMs: Long = 15_000L,
     val stops: List<Stop> = emptyList(),
     val vehicles: List<Vehicle> = emptyList(),
     val activeFilter: TransportType? = null,
@@ -74,6 +77,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var pollingJob: Job? = null
     private var searchJob: Job? = null
     private var routeShapeJob: Job? = null
+    private var lastServerChangeMs: Long = 0L
 
     init {
         val favStops = repository.loadFavoriteStopIds()
@@ -102,7 +106,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         statusError = status.error
                     )
                 }
-                refreshGpsOnce()
+                refreshGpsOnce(force = true)
                 startForegroundPolling()
                 BusMonitorService.syncState(
                     getApplication(),
@@ -129,16 +133,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshGpsOnce() {
+    fun refreshGpsOnce(force: Boolean = false) {
         if (_uiState.value.isRefreshingGps) return
         viewModelScope.launch {
             _uiState.update { it.copy(isRefreshingGps = true) }
-            val resp = repository.refreshGps()
+            val resp = repository.refreshGps(force = force)
+            if (resp == null) {
+                // HTTP 304 Not Modified — keep current smooth motion undisturbed!
+                _uiState.update { it.copy(isRefreshingGps = false, statusError = null) }
+                return@launch
+            }
+            val nowMs = SystemClock.uptimeMillis()
+            val measuredInterval = if (lastServerChangeMs > 0L && resp.vehicles.isNotEmpty()) {
+                (nowMs - lastServerChangeMs).coerceIn(8_000L, 17_000L)
+            } else {
+                15_000L
+            }
+            if (resp.vehicles.isNotEmpty() && resp.error == null) {
+                lastServerChangeMs = nowMs
+            }
             _uiState.update {
                 it.copy(
                     isRefreshingGps = false,
                     vehicles = if (resp.vehicles.isNotEmpty()) resp.vehicles else it.vehicles,
                     lastGpsEpochSec = if (resp.updatedEpochSec > 0) resp.updatedEpochSec else it.lastGpsEpochSec,
+                    gpsUpdateSeq = if (resp.vehicles.isNotEmpty()) it.gpsUpdateSeq + 1 else it.gpsUpdateSeq,
+                    gpsIntervalMs = measuredInterval,
                     statusError = resp.error
                 )
             }
@@ -442,6 +462,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
-        private const val FOREGROUND_POLL_MS = 10_000L
+        private const val FOREGROUND_POLL_MS = 4_000L
     }
 }

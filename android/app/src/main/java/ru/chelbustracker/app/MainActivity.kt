@@ -161,7 +161,7 @@ class MainActivity : ComponentActivity() {
                                 onClearRouteSelection = viewModel::clearRouteSelection,
                                 onCycleMapStyle = viewModel::cycleMapStyle,
                                 onToggle3DMode = viewModel::toggle3DMode,
-                                onRefreshNow = viewModel::refreshGpsOnce,
+                                onRefreshNow = { viewModel.refreshGpsOnce(force = true) },
                                 onMapCameraFocused = viewModel::onCameraFocused,
                                 onMapBoundsFocused = viewModel::onBoundsFocused
                             )

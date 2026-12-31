@@ -20,6 +20,9 @@ class TransitRepository(context: Context) {
 
     private val routeGeometryFetcher = RouteGeometryFetcher(appContext, json)
 
+    @Volatile
+    private var lastGpsModifiedHeader: String? = null
+
     suspend fun initialize(forceRefresh: Boolean = false): EngineStatus =
         withContext(Dispatchers.IO) {
             if (!forceRefresh) {
@@ -58,11 +61,16 @@ class TransitRepository(context: Context) {
         initialize(forceRefresh = false).ok
     }
 
-    suspend fun refreshGps(): GpsRefreshResponse = withContext(Dispatchers.IO) {
+    suspend fun refreshGps(force: Boolean = false): GpsRefreshResponse? = withContext(Dispatchers.IO) {
         try {
-            val gpsText = TransitHttpClient.fetchGortransText(TransitHttpClient.GPS_PATH)
-            val raw = NativeBridge.ingestGps(gpsText)
-            decodeOrDefault(raw) { GpsRefreshResponse(error = it) }
+            when (val res = TransitHttpClient.fetchGpsIfModified(if (force) null else lastGpsModifiedHeader)) {
+                GpsFetchResult.NotModified -> null
+                is GpsFetchResult.Updated -> {
+                    lastGpsModifiedHeader = res.lastModified
+                    val raw = NativeBridge.ingestGps(res.text)
+                    decodeOrDefault(raw) { GpsRefreshResponse(error = it) }
+                }
+            }
         } catch (e: Exception) {
             GpsRefreshResponse(error = "Ошибка обновления GPS: ${e.message ?: "нет связи"}")
         }

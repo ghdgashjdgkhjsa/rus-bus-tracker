@@ -1,10 +1,11 @@
 package ru.chelbustracker.app.ui.map
 
-import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.graphics.RectF
-import android.view.animation.LinearInterpolator
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -144,18 +145,6 @@ private fun arrowImageId(type: TransportType): String = "arrow_${type.wire}"
 private fun badgeImageId(type: TransportType, routeNum: String, selected: Boolean): String =
     "badge_${type.wire}_${routeNum}_${if (selected) "s" else "n"}"
 
-private fun interpolateAngleDeg(from: Double, to: Double, t: Float): Double {
-    var diff = ((to - from + 540.0) % 360.0) - 180.0
-    if (diff < -180.0) diff += 360.0
-    return (from + diff * t + 360.0) % 360.0
-}
-
-private class VehicleAnimState {
-    var prevById: Map<String, Vehicle> = emptyMap()
-    var lastRenderedById: Map<String, Vehicle> = emptyMap()
-    var animator: ValueAnimator? = null
-}
-
 @SuppressLint("MissingPermission")
 @Composable
 fun MapScreen(
@@ -192,7 +181,8 @@ fun MapScreen(
     var loadedStyle by remember { mutableStateOf<Style?>(null) }
     var loadedStyleUrl by remember { mutableStateOf<String?>(null) }
     val registeredSprites = remember { HashSet<String>() }
-    val animState = remember { VehicleAnimState() }
+    val motionEngine = remember { VehicleMotionEngine() }
+    var isMapResumed by remember { mutableStateOf(true) }
 
     val currentStyleSpec = MAP_STYLES[state.mapStyleIndex.coerceIn(0, MAP_STYLES.lastIndex)]
 
@@ -436,15 +426,21 @@ fun MapScreen(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> mapView.onStart()
-                Lifecycle.Event.ON_RESUME -> mapView.onResume()
-                Lifecycle.Event.ON_PAUSE -> mapView.onPause()
+                Lifecycle.Event.ON_RESUME -> {
+                    isMapResumed = true
+                    mapView.onResume()
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    isMapResumed = false
+                    mapView.onPause()
+                }
                 Lifecycle.Event.ON_STOP -> mapView.onStop()
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            animState.animator?.cancel()
+            isMapResumed = false
             lifecycleOwner.lifecycle.removeObserver(observer)
             mapView.onDestroy()
         }
@@ -548,52 +544,33 @@ fun MapScreen(
         pushStopsAndRoute(style, state)
     }
 
-    // Smooth 60 FPS vehicle position interpolation whenever GPS updates arrive
-    LaunchedEffect(loadedStyle, state.vehicles) {
-        val style = loadedStyle ?: return@LaunchedEffect
-        val targetList = state.vehicles
-        if (targetList.isEmpty()) {
-            pushVehicleFeatures(style, state, emptyList())
-            return@LaunchedEffect
-        }
-
-        val startMap = animState.lastRenderedById.ifEmpty { animState.prevById }
-        if (startMap.isEmpty()) {
-            animState.prevById = targetList.associateBy { it.id }
-            animState.lastRenderedById = animState.prevById
-            pushVehicleFeatures(style, state, targetList)
-            return@LaunchedEffect
-        }
-
-        animState.animator?.cancel()
-        val animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 1400L
-            interpolator = LinearInterpolator()
-            addUpdateListener { va ->
-                val t = va.animatedValue as Float
-                val activeStyle = loadedStyle ?: return@addUpdateListener
-                val interpolated = targetList.map { target ->
-                    val start = startMap[target.id] ?: return@map target
-                    val dLat = Math.abs(target.lat - start.lat)
-                    val dLng = Math.abs(target.lng - start.lng)
-                    // Jump immediately if GPS teleported > ~1.5 km
-                    if (dLat > 0.015 || dLng > 0.015) return@map target
-                    target.copy(
-                        lat = start.lat + (target.lat - start.lat) * t,
-                        lng = start.lng + (target.lng - start.lng) * t,
-                        bearingDeg = interpolateAngleDeg(start.bearingDeg, target.bearingDeg, t)
-                    )
-                }
-                animState.lastRenderedById = interpolated.associateBy { it.id }
-                pushVehicleFeatures(activeStyle, latestState, interpolated)
-            }
-        }
-        animState.prevById = targetList.associateBy { it.id }
-        animState.animator = animator
-        animator.start()
+    // Feed fresh server GPS ticks into the continuous kinematic motion engine
+    LaunchedEffect(state.gpsUpdateSeq, state.vehicles) {
+        if (state.vehicles.isEmpty()) return@LaunchedEffect
+        motionEngine.onGpsTick(
+            newVehicles = state.vehicles,
+            nowMs = SystemClock.uptimeMillis(),
+            intervalMs = state.gpsIntervalMs,
+            activeRouteTransport = state.selectedRouteTransport,
+            activeRouteNum = state.selectedRouteNum,
+            activeRouteRoad = state.selectedRouteRoadPoints
+        )
     }
 
-    // Re-render vehicles immediately on filter/selection change
+    // Continuous 30 FPS silky-smooth movement loop (Yandex Maps style)
+    LaunchedEffect(loadedStyle, isMapResumed) {
+        val style = loadedStyle ?: return@LaunchedEffect
+        if (!isMapResumed) return@LaunchedEffect
+        while (isActive) {
+            val frameVehicles = motionEngine.sampleFrame(SystemClock.uptimeMillis())
+            if (frameVehicles.isNotEmpty()) {
+                pushVehicleFeatures(style, latestState, frameVehicles)
+            }
+            delay(33L)
+        }
+    }
+
+    // Re-render immediately on filter/selection changes
     LaunchedEffect(
         loadedStyle,
         state.activeFilter,
@@ -602,7 +579,7 @@ fun MapScreen(
         state.selectedVehicle?.id
     ) {
         val style = loadedStyle ?: return@LaunchedEffect
-        val list = animState.lastRenderedById.values.toList().ifEmpty { state.vehicles }
+        val list = motionEngine.sampleFrame(SystemClock.uptimeMillis()).ifEmpty { state.vehicles }
         pushVehicleFeatures(style, state, list)
     }
 
